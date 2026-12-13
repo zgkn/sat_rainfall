@@ -264,7 +264,7 @@ def test_the_tests_cannot_reach_the_real_service():
 
 def test_probe_index_shows_the_links_of_the_index_pages(site, capsys):
     s = site({}, indexes={"/rainmap/": b'<html><a href="hourly/">hourly/</a> <a href="v8/">v8/</a><a href="?C=N">sort</a></html>',
-                          "/rainmap/hourly/": b"<html>nothing but text here</html>"})
+                          "/rainmap/realtime_ver/": b"<html>nothing but text here</html>"})
     assert gsmap.main(["--probe", "--probe-index", "--today", str(TODAY), "--http-root", s.root]) == 1
     out = capsys.readouterr().out
     assert f"200 text/html {s.root}/ links: hourly/ v8/" in out                  # the sort link is left out
@@ -282,4 +282,4 @@ def test_probe_walk_follows_the_newest_folder_down_to_the_files(site):
     assert [l.split()[0] for l in lines] == ["200"] * 4
     assert lines[0].endswith("2025/ 2026/") and lines[2].endswith("12/ 13/")             # absolute and parent links are left out
     assert "gsmap_nrt.20261213.0100.dat.gz" in lines[3] and s.root + "/hourly/2026/12/13/" in lines[3]
-    assert gsmap.probe_walk(s.root, "nothing/")[0].startswith("404")
+    assert gsmap.probe_walk(s.root, "nothing/")[0].startswith("403")                  # the fake refuses unknown folders

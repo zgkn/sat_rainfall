@@ -619,7 +619,7 @@ def main(argv=None):
         print(("OK: " + a.http_root + "/" + layout[0] + "/<yyyy>/<mm>/<dd>/" + layout[1]) if layout else
               "no hourly file found: JAXA's HTTPS service did not answer for any of these URLs")
         if a.probe_index:
-            for line in probe_index(a.http_root, relative=("realtime_ver/v9/",)):
+            for line in probe_index(a.http_root, relative=("", "realtime_ver/", "realtime_ver/v9/")):
                 note("index: " + line)
             for start in ("realtime_ver/v8/hourly/", "realtime_ver/v9/hourly/", "realtime_ver/v8/hourly_G/"):
                 note("walk: " + " || ".join(probe_walk(a.http_root, start)))
