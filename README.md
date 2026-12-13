@@ -31,7 +31,7 @@ python gsmap.py --include-today --publish-dir publish --assets ../model_forecast
 
 | Trigger | What runs |
 |---|---|
-| **Run workflow** (Actions tab) | tests, download, build. Inputs: number of days, `nrt` or `gauge`, `source` (`auto`, `https`, `ftp`), `demo` |
+| **Run workflow** (Actions tab) | tests, download, build. Inputs: number of days, `product` (`auto`, `nrt`, `gauge`), `source` (`auto`, `https`, `ftp`), `demo` |
 | Daily at 05:17 UTC | the same, so the page always shows the last full week |
 | Every 3 hours (minute 47) | the same, so the `data` branch follows the day in progress |
 | Push to any branch | tests only |
@@ -77,21 +77,30 @@ tools can read the latest rainfall without parsing the page. Read it raw, for ex
 
 ### Where the files come from
 
-JAXA suspended public access to its dissemination system after an unauthorized-access incident and now serves GSMaP
-through a **temporary HTTPS copy**: `https://ghrsst.jaxa.jp/nrt/gsmap/rainmap/` (no account, about one week kept, little
-capacity, "please do not put a heavy load on it"; the folders below the top one are those of the FTP service). It may be
-withdrawn when the old service is restored. `--source` chooses:
+JAXA suspended public access to its dissemination system after an unauthorized-access incident (the FTP server now
+refuses connections) and serves GSMaP through a **temporary HTTPS copy**: `https://ghrsst.jaxa.jp/nrt/gsmap/rainmap/` (no
+account, about one week kept, little capacity, "please do not put a heavy load on it"). It may be withdrawn when the old
+service is restored. `--source` chooses:
 
 * `auto` (default): HTTPS when it answers, otherwise FTP when `GSMAP_USER` and `GSMAP_PASSWORD` are set.
 * `https`, `ftp`: only that one. The workflow has the same choice as an input.
+
+**Which product.** The index pages of the HTTPS service list `realtime_ver/v8/hourly/` (plain GSMaP_NRT) and `hourly_G/`
+(gauge-adjusted GSMaP_Gauge_NRT), but on 13 Dec 2026 only `hourly_G/YYYY/MM/DD/gsmap_gauge.YYYYMMDD.HH00.dat.gz` holds
+files; `hourly/` answers 404. `--product auto` (default) therefore uses NRT when it is served and the gauge-adjusted
+product otherwise, and says which one it used: the page header, `manifest.json` and `product` in `summary.json` name it
+(`nrt` or `gauge`). The two are never mixed in a cached day (a cache made from the other product is fetched again). The
+gauge-adjusted product is not identical to NRT (it is corrected with rain-gauge analyses), so the numbers can shift a little
+when the product changes.
 
 Over HTTPS the script is deliberately gentle: it asks for a file only when the hour is missing from the cache (a run
 usually fetches nothing or a few hours), at most one request every 0.3 s over 2 workers, never lists folders (the service
 only answers complete URLs), and stops asking for later hours of the day in progress after two that are not there yet.
 The first run, or a run after the cache was lost, fetches the whole week once (about 170 files). Because only about a week is kept, a day
-older than that can only come from the cache. The layout below the top folder is tried in a few places
-(`REMOTE_DIRS`, file names `gsmap_nrt.<yyyymmdd>.<hh>00.dat.gz`); **`python gsmap.py --probe` shows which URLs answer** and the
-workflow log prints every URL it tried when none does. `--http-root`, `--remote-dir` and `--http-name` change where it
+older than that can only come from the cache. The folders below the top one are tried in a few places
+(`HTTP_DIRS`: `realtime_ver/v8` and `v9`, file names `gsmap_<product>.<yyyymmdd>.<hh>00.dat.gz`); **`python gsmap.py --probe
+--probe-index` shows which URLs answer and what the index pages list**, the small workflow *Probe JAXA HTTPS* runs that on
+GitHub and shows the answers as annotations, and a failed run lists every URL it tried. `--http-root`, `--remote-dir` and `--http-name` change where it
 looks (also as `GSMAP_HTTP_ROOT`, `GSMAP_REMOTE_DIRS`, `GSMAP_HTTP_NAME`).
 
 ### The files
@@ -99,7 +108,7 @@ looks (also as `GSMAP_HTTP_ROOT`, `GSMAP_REMOTE_DIRS`, `GSMAP_HTTP_NAME`).
 `gsmap.py` reads the hourly binary files: 3600 x 1200 little-endian float32, 0.1 degree, 60N-60S, row 0 = north,
 rain rate in mm/h, negative = missing. A file with the wrong size or implausible values is rejected rather than plotted.
 
-* `--product nrt` (default) is GSMaP_NRT, `--product gauge` the gauge-adjusted GSMaP_Gauge_NRT.
+* `--product nrt` is GSMaP_NRT, `--product gauge` the gauge-adjusted GSMaP_Gauge_NRT, `auto` (default) as above.
 * A day needs at least `--min-hours` (18) hourly files and a cell at least that many valid hours, otherwise it is left
   out; the header of each day shows the file count. Missing hours are retried on the next run.
 * Hours are labelled with the time stamp of the JAXA file (`HH00`, UTC). The cache of a day holds the sums and the hourly

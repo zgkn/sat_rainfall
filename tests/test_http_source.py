@@ -77,9 +77,21 @@ class Site:
         return [r["path"] for r in self.log if r["method"] == "GET" and not r["path"].endswith("/")]
 
 
-def put(files, day, hours, folder=DIR):
+GAUGE_DIR = "realtime_ver/v8/hourly_G"
+
+
+def put(files, day, hours, folder=DIR, prefix="gsmap_nrt"):
     for h in hours:
-        files[f"/rainmap/{folder}/{day:%Y/%m/%d}/gsmap_nrt.{day:%Y%m%d}.{h:02d}00.dat.gz"] = gz_hour(h)
+        files[f"/rainmap/{folder}/{day:%Y/%m/%d}/{prefix}.{day:%Y%m%d}.{h:02d}00.dat.gz"] = gz_hour(h)
+
+
+def gauge_week(today_hours):
+    """What JAXA's temporary service carries on 13 Dec 2026: only the gauge-adjusted hourly_G folder."""
+    files = {}
+    for d in (TODAY - dt.timedelta(days=2), YESTERDAY):
+        put(files, d, range(24), folder=GAUGE_DIR, prefix="gsmap_gauge")
+    put(files, TODAY, range(today_hours), folder=GAUGE_DIR, prefix="gsmap_gauge")
+    return files
 
 
 @pytest.fixture(autouse=True)
@@ -283,3 +295,72 @@ def test_probe_walk_follows_the_newest_folder_down_to_the_files(site):
     assert lines[0].endswith("2025/ 2026/") and lines[2].endswith("12/ 13/")             # absolute and parent links are left out
     assert "gsmap_nrt.20261213.0100.dat.gz" in lines[3] and s.root + "/hourly/2026/12/13/" in lines[3]
     assert gsmap.probe_walk(s.root, "nothing/")[0].startswith("403")                  # the fake refuses unknown folders
+
+
+def manifest(tmp_path, name="a"):
+    return json.loads((tmp_path / f"site_{name}" / "data" / "manifest.json").read_text())
+
+
+def test_auto_uses_the_gauge_product_when_that_is_all_the_service_carries(site, monkeypatch, tmp_path, capsys):
+    s = site(gauge_week(3))
+    summary = run(monkeypatch, tmp_path, s.root, "--source", "https")              # --product defaults to auto
+    assert summary["product"] == "gauge" and "Gauge" in summary["source"]
+    assert manifest(tmp_path)["source"] == "JAXA GSMaP Gauge NRT"                    # the page names what it shows
+    assert [d["hours"] for d in summary["days"]] == [24, 24, 3]
+    err = capsys.readouterr().err
+    assert "GSMaP NRT is not on the HTTPS service" in err and "gauge-adjusted" in err
+    assert s.downloads() and all("/realtime_ver/v8/hourly_G/" in p for p in s.downloads())
+
+
+def test_auto_prefers_nrt_when_the_service_carries_both(site, monkeypatch, tmp_path, capsys):
+    files = week(2)
+    files.update(gauge_week(2))
+    s = site(files)
+    summary = run(monkeypatch, tmp_path, s.root, "--source", "https")
+    assert summary["product"] == "nrt" and manifest(tmp_path)["source"] == "JAXA GSMaP NRT"
+    assert "is not on the HTTPS service" not in capsys.readouterr().err
+    assert not [p for p in s.downloads() if "hourly_G" in p]                          # the gauge files were never downloaded
+
+
+def test_a_product_that_was_asked_for_does_not_silently_become_another(site, monkeypatch, tmp_path):
+    s = site(gauge_week(2))
+    with pytest.raises(SystemExit) as e:
+        run(monkeypatch, tmp_path, s.root, "--source", "https", "--product", "nrt")
+    assert "no hourly file found over HTTPS" in str(e.value)
+
+
+def test_asking_for_gauge_works_and_probing_both_products_is_cheap(site, monkeypatch, tmp_path):
+    s = site(gauge_week(2))
+    summary = run(monkeypatch, tmp_path, s.root, "--source", "https", "--product", "gauge")
+    assert summary["product"] == "gauge"
+    s.log.clear()
+    gsmap.main(["--probe", "--today", str(TODAY), "--http-root", s.root])
+    assert len(s.log) <= 6                                                              # a handful of HEAD requests
+
+
+def test_the_ftp_fallback_stays_nrt_under_auto(monkeypatch, tmp_path):
+    monkeypatch.setattr(gsmap, "Ftp", Server())
+    summary = run(monkeypatch, tmp_path, "http://127.0.0.1:9/rainmap", creds=True)
+    assert summary["product"] == "nrt"
+
+
+def test_a_day_is_never_cached_from_two_products(tmp_path):
+    import numpy as np
+    from test_gsmap import FakeClient
+    day = dt.date(2026, 11, 9)
+    gsmap.fetch_day(FakeClient(rate=1.0), day, tmp_path, product="gauge")
+    again = FakeClient(rate=1.0)
+    gsmap.fetch_day(again, day, tmp_path, product="gauge")
+    assert again.downloads == []                                                        # same product: served from the cache
+    other = FakeClient(rate=1.0)
+    gsmap.fetch_day(other, day, tmp_path, product="nrt")
+    assert len(other.downloads) == 24                                                   # another product: fetched again
+    path = gsmap.day_cache(tmp_path, day)
+    with np.load(path) as z:                                                            # a cache from before the product was
+        old = {k: z[k] for k in z.files if k != "product"}                              # recorded counts as NRT
+    np.savez_compressed(path, **old)
+    legacy = FakeClient(rate=1.0)
+    gsmap.fetch_day(legacy, day, tmp_path, product="nrt")
+    assert legacy.downloads == []
+    gsmap.fetch_day(legacy, day, tmp_path, product="gauge")
+    assert len(legacy.downloads) == 24

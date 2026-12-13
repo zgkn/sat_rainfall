@@ -103,13 +103,15 @@ def parse_hourly(raw):
 
 
 # ---- JAXA HTTPS (temporary alternative while the FTP / dissemination service is suspended) ---------------------
-# No account is needed. The server only answers complete URLs (no folder listing), keeps about a week, has little capacity
-# and asks users not to load it heavily: one request every HTTP_INTERVAL seconds in total, and only hours that are missing.
+# No account is needed. It keeps about a week, has little capacity and asks users not to load it heavily: one request every
+# HTTP_INTERVAL seconds in total, and only hours that are missing. On 13 Dec 2026 its index pages list `hourly/` and
+# `hourly_G/` under realtime_ver/v8 and v9, but only the gauge-adjusted hourly_G folder holds files (hourly/ answers 404).
 HTTP_ROOT = "https://ghrsst.jaxa.jp/nrt/gsmap/rainmap"
 HTTP_USER_AGENT = "sat-rainfall-workflow/1.0 (GSMaP NRT hourly files, low request rate)"
 HTTP_INTERVAL = 0.3
-HTTP_NAMES = {"nrt": ["gsmap_nrt.{ymd}.{hh}00.dat.gz", "gsmap_nrt.{ymd}.{hh}00.dat"],
-              "gauge": ["gsmap_gauge.{ymd}.{hh}00.dat.gz", "gsmap_gauge.{ymd}.{hh}00.dat"]}
+HTTP_DIRS = {"nrt": ["/realtime_ver/v8/hourly", "/realtime_ver/v9/hourly"],
+             "gauge": ["/realtime_ver/v8/hourly_G", "/realtime_ver/v9/hourly_G"]}
+HTTP_NAMES = {"nrt": ["gsmap_nrt.{ymd}.{hh}00.dat.gz"], "gauge": ["gsmap_gauge.{ymd}.{hh}00.dat.gz"]}
 _last_request = [0.0]
 _throttle_lock = threading.Lock()
 
@@ -317,13 +319,15 @@ def day_cache(cache_dir, day):
     return Path(cache_dir) / f"day_{day:%Y%m%d}.npz"
 
 
-def load_day(path, ids):
+def load_day(path, ids, product="nrt"):
     """Cached sums of a day, or an empty day. The hourly place series cannot be rebuilt from the sums, so a cache made for
-    another set of places is dropped (its hours are downloaded again)."""
+    another set of places is dropped (its hours are downloaded again), and so is one made from another product (NRT and
+    the gauge-adjusted product are never mixed in a day; a cache from before this was recorded is NRT)."""
     if path.exists():
         try:
             with np.load(path) as z:
-                if z["sum"].shape == (NY, NX) and list(z["ids"]) == ids:
+                made_of = str(z["product"]) if "product" in z.files else "nrt"
+                if z["sum"].shape == (NY, NX) and list(z["ids"]) == ids and made_of == product:
                     return z["sum"].copy(), z["cnt"].copy(), z["hours"].copy(), z["tsm"].copy(), z["tsx"].copy()
         except Exception as e:
             warn(f"ignoring unreadable cache {path.name}: {e}")
@@ -331,7 +335,7 @@ def load_day(path, ids):
     return np.zeros((NY, NX), np.float32), np.zeros((NY, NX), np.uint8), np.zeros(24, bool), nan, nan.copy()
 
 
-def fetch_day(client, day, cache_dir, places=(), live=False):
+def fetch_day(client, day, cache_dir, places=(), live=False, product="nrt"):
     """Add every hour of `day` that is not cached yet. Returns (sum, cnt, hours, mean series, max series) and writes the
     cache. The series are (24, n places) hourly rain rates in mm/h.
 
@@ -340,7 +344,7 @@ def fetch_day(client, day, cache_dir, places=(), live=False):
     other days after 6 (a day the server no longer keeps would otherwise cost 24 requests on every run)."""
     path = day_cache(cache_dir, day)
     ids = [p.id for p in places]
-    s, c, hours, tsm, tsx = load_day(path, ids)
+    s, c, hours, tsm, tsx = load_day(path, ids, product)
     if hours.all():
         return s, c, hours, tsm, tsx
     files = client.day_files(day)
@@ -370,7 +374,7 @@ def fetch_day(client, day, cache_dir, places=(), live=False):
     print(f"{day}: {hours.sum()}/24 hourly files ({new} new" + (f", {missing} not on the server yet" if missing else "") + ")",
           flush=True)
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, sum=s, cnt=c, hours=hours, tsm=tsm, tsx=tsx, ids=np.array(ids))
+    np.savez_compressed(path, sum=s, cnt=c, hours=hours, tsm=tsm, tsx=tsx, ids=np.array(ids), product=np.array(product))
     return s, c, hours, tsm, tsx
 
 
@@ -561,8 +565,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--days", type=int, default=7, help="number of complete UTC days (default 7)")
     ap.add_argument("--end", type=dt.date.fromisoformat, help="last day, YYYY-MM-DD (default: yesterday, UTC)")
-    ap.add_argument("--product", choices=list(REMOTE_DIRS), default="nrt",
-                    help="nrt = GSMaP_NRT (default); gauge = gauge-adjusted GSMaP_Gauge_NRT")
+    ap.add_argument("--product", choices=["auto", "nrt", "gauge"], default=os.environ.get("GSMAP_PRODUCT", "auto"),
+                    help="nrt = GSMaP_NRT; gauge = gauge-adjusted GSMaP_Gauge_NRT; auto (default) = NRT, or the gauge-adjusted "
+                         "product when that is all the HTTPS service carries (the product used is named on the page and in "
+                         "summary.json)")
     ap.add_argument("--source", choices=["auto", "https", "ftp"], default=os.environ.get("GSMAP_SOURCE", "auto"),
                     help="https = JAXA's HTTPS service, no account (temporary alternative); ftp = the registered FTP service "
                          "(GSMAP_USER, GSMAP_PASSWORD); auto (default) = https, and ftp when https does not answer")
@@ -593,7 +599,11 @@ def main(argv=None):
 
     user = os.environ.get("GSMAP_USER", "").strip()          # pasted secrets often carry a trailing newline or space
     pw = os.environ.get("GSMAP_PASSWORD", "").strip()
-    dirs = [d.strip() for d in a.remote_dir.split(",")] if a.remote_dir else REMOTE_DIRS[a.product]
+    override = [d.strip() for d in a.remote_dir.split(",")] if a.remote_dir else None
+    products = ["nrt", "gauge"] if a.product == "auto" else [a.product]           # in order of preference
+    ftp_dirs = lambda prod: override or REMOTE_DIRS[prod]
+    http_dirs = lambda prod: override or HTTP_DIRS[prod]
+    product = products[0]                                                          # the one actually used, set below
     today = a.today or dt.datetime.now(dt.timezone.utc).date()
     end = a.end or (today - dt.timedelta(days=1))
     days = window(end, a.days)
@@ -607,23 +617,28 @@ def main(argv=None):
     if a.list is not None:
         if not (user and pw):
             die("set GSMAP_USER and GSMAP_PASSWORD first")
-        c = Ftp(a.host, user, pw, dirs)
+        c = Ftp(a.host, user, pw, ftp_dirs(product))
         print("\n".join(c.list_dir(a.list)))
         return 0
 
     names = [a.http_name] if a.http_name else None
     if a.probe:
-        layout, tried = find_http_layout(a.http_root, dirs, a.product, today - dt.timedelta(days=1), names=names)
-        for url, code in tried:
-            print(f"{code or 'no connection':>13}  {url}")
-        print(("OK: " + a.http_root + "/" + layout[0] + "/<yyyy>/<mm>/<dd>/" + layout[1]) if layout else
-              "no hourly file found: JAXA's HTTPS service did not answer for any of these URLs")
+        found = None
+        for prod in products:
+            layout, tried = find_http_layout(a.http_root, http_dirs(prod), prod, today - dt.timedelta(days=1), names=names)
+            for url, code in tried:
+                print(f"{code or 'no connection':>13}  {url}")
+            if layout:
+                found = (prod, layout)
+                break
+        print(("OK (" + PRODUCT_NAME[found[0]] + "): " + a.http_root + "/" + found[1][0] + "/<yyyy>/<mm>/<dd>/" + found[1][1])
+              if found else "no hourly file found: JAXA's HTTPS service did not answer for any of these URLs")
         if a.probe_index:
             for line in probe_index(a.http_root, relative=("", "realtime_ver/", "realtime_ver/v9/")):
                 note("index: " + line)
-            for start in ("realtime_ver/v8/hourly/", "realtime_ver/v9/hourly/", "realtime_ver/v8/hourly_G/"):
+            for start in ("realtime_ver/v8/hourly/", "realtime_ver/v9/hourly_G/", "realtime_ver/v8/hourly_G/"):
                 note("walk: " + " || ".join(probe_walk(a.http_root, start)))
-        return 0 if layout else 1
+        return 0 if found else 1
 
     regions = a.assets / "regions.geojson" if a.assets else None
     if regions is not None and not regions.exists():
@@ -642,33 +657,42 @@ def main(argv=None):
             today_entry = demo_partial(shown.pop(), 7)
         result = shown
     else:
-        make_client, how = None, ""
+        make_client, how, tried_all = None, "", []
         if a.source in ("auto", "https"):
-            layout, tried = find_http_layout(a.http_root, dirs, a.product, today - dt.timedelta(days=1), names=names)
-            if layout:
-                folder, name = layout
-                make_client, how = (lambda: Http(a.http_root, folder, name)), f"HTTPS {a.http_root}/{folder}"
-                if (today - days[0]).days > 7:
-                    warn("the HTTPS service keeps about a week: days older than that can only come from the cache")
-            else:
-                why = "; ".join(f"{u} -> {c or 'no connection'}" for u, c in tried[:8])
+            for prod in products:
+                layout, tried = find_http_layout(a.http_root, http_dirs(prod), prod, today - dt.timedelta(days=1),
+                                                 hours=(12,) if len(products) > 1 else (12, 3), names=names)
+                tried_all += tried
+                if layout:
+                    folder, name = layout
+                    product = prod
+                    make_client, how = (lambda: Http(a.http_root, folder, name)), f"HTTPS {a.http_root}/{folder}"
+                    if prod != products[0]:
+                        warn(f"{PRODUCT_NAME[products[0]]} is not on the HTTPS service; using {PRODUCT_NAME[prod]} "
+                             f"(gauge-adjusted), named as such on the page and in summary.json")
+                    if (today - days[0]).days > 7:
+                        warn("the HTTPS service keeps about a week: days older than that can only come from the cache")
+                    break
+            if make_client is None:
+                why = "; ".join(f"{u} -> {c or 'no connection'}" for u, c in tried_all[:8])
                 if a.source == "https":
                     die(f"no hourly file found over HTTPS. Tried: {why}. Check the layout with: python gsmap.py --probe "
-                             f"(--http-root, --remote-dir and --http-name change where it looks)")
+                        f"--probe-index (--http-root, --remote-dir, --http-name and --product change where it looks)")
                 warn(f"the HTTPS service did not answer ({why})" + ("; trying FTP" if user and pw else ""))
         if make_client is None:
             if not (user and pw):
                 die("no data source: the HTTPS service did not answer, and there is no FTP account (GSMAP_USER and "
-                         "GSMAP_PASSWORD, free registration at https://sharaku.eorc.jaxa.jp/GSMaP/registration.html). "
-                         "Check the HTTPS layout with: python gsmap.py --probe")
-            make_client, how = (lambda: Ftp(a.host, user, pw, dirs)), f"FTP {a.host}"
-        note(f"source: {how}")
+                    "GSMAP_PASSWORD, free registration at https://sharaku.eorc.jaxa.jp/GSMaP/registration.html). "
+                    "Check the HTTPS layout with: python gsmap.py --probe --probe-index")
+            product = products[0]
+            make_client, how = (lambda: Ftp(a.host, user, pw, ftp_dirs(product))), f"FTP {a.host}"
+        note(f"source: {how} | product: {PRODUCT_NAME[product]}")
         workers = a.workers or (2 if how.startswith("HTTPS") else 3)
 
         def one(day):
             c = make_client()
             try:
-                return fetch_day(c, day, a.cache_dir, places, live=day >= today)
+                return fetch_day(c, day, a.cache_dir, places, live=day >= today, product=product)
             finally:
                 c.close()
 
@@ -704,10 +728,10 @@ def main(argv=None):
                 old.unlink()
         if not result:
             die(f"no usable days from {how}. Check the layout (python gsmap.py --probe, or --list / for FTP; tried "
-                     f"{', '.join(dirs)})")
-    write_site(a.out, result, site_places, a.product, a.demo, a.assets, columns=places)
+                     f"{', '.join(http_dirs(product) if how.startswith('HTTPS') else ftp_dirs(product))})")
+    write_site(a.out, result, site_places, product, a.demo, a.assets, columns=places)
     if a.publish_dir:
-        summary = build_summary(result + ([today_entry] if today_entry else []), places, a.product, a.demo)
+        summary = build_summary(result + ([today_entry] if today_entry else []), places, product, a.demo)
         write_publish(a.publish_dir, a.out, summary)
     return 0
 

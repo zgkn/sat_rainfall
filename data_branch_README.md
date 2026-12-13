@@ -12,7 +12,8 @@ JAXA file (`HH:00`). Data: GSMaP (c) JAXA.
 
 ```
 generated_at   UTC time of the build
-product        "nrt" (GSMaP_NRT) or "gauge" (gauge-adjusted GSMaP_Gauge_NRT)
+product        "nrt" (GSMaP_NRT) or "gauge" (gauge-adjusted GSMaP_Gauge_NRT): the one in use depends on what JAXA
+               serves (from 13 Dec 2026 its temporary HTTPS service carries only the gauge-adjusted one)
 units          {"daily": "mm/day", "hourly": "mm/h"}
 days           [{date (UTC), hours (hourly files used, 0-24), partial (bool)}], oldest first
 areas          {id: {name, kind, group, members?, cells,

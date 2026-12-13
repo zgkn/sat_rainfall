@@ -7,10 +7,10 @@ on:
         description: "Number of complete UTC days to average (ending yesterday)"
         default: "7"
       product:
-        description: "nrt = GSMaP_NRT, gauge = gauge-adjusted GSMaP_Gauge_NRT"
+        description: "auto = GSMaP_NRT, or the gauge-adjusted GSMaP_Gauge_NRT when that is all JAXA's HTTPS service carries"
         type: choice
-        options: [nrt, gauge]
-        default: nrt
+        options: [auto, nrt, gauge]
+        default: auto
       source:
         description: "auto = JAXA's HTTPS service (no account), FTP when it does not answer; or force one of them"
         type: choice
@@ -104,7 +104,7 @@ jobs:
           GSMAP_USER: ${{ secrets.GSMAP_USER }}
           GSMAP_PASSWORD: ${{ secrets.GSMAP_PASSWORD }}
           DAYS: ${{ inputs.days || '7' }}
-          PRODUCT: ${{ inputs.product || 'nrt' }}
+          PRODUCT: ${{ inputs.product || 'auto' }}
           SOURCE: ${{ inputs.source || 'auto' }}
           DEMO: ${{ inputs.demo && '--demo' || '' }}
         # --include-today only feeds summary.json (the day in progress); the page is built from complete days as before
