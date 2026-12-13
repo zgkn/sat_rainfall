@@ -364,3 +364,16 @@ def test_a_day_is_never_cached_from_two_products(tmp_path):
     assert legacy.downloads == []
     gsmap.fetch_day(legacy, day, tmp_path, product="gauge")
     assert len(legacy.downloads) == 24
+
+
+def test_the_run_counts_what_it_asked_of_the_server(site, monkeypatch, tmp_path, capsys):
+    files = week(3)
+    s = site(files)
+    run(monkeypatch, tmp_path, s.root, "--source", "https")
+    assert gsmap.STATS["files"] == 2 * 24 + 3 and gsmap.STATS["cached_days"] == 0
+    first = gsmap.STATS["requests"]
+    put(files, TODAY, range(3, 5))
+    run(monkeypatch, tmp_path, s.root, "--source", "https", name="b")
+    assert gsmap.STATS["files"] == 2 and gsmap.STATS["cached_days"] == 2              # two complete days came from the cache
+    assert gsmap.STATS["requests"] < first / 4                                         # and very few requests were needed
+    assert "fetched 2 hourly files" in capsys.readouterr().out

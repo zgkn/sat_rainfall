@@ -114,11 +114,15 @@ HTTP_DIRS = {"nrt": ["/realtime_ver/v8/hourly", "/realtime_ver/v9/hourly"],
 HTTP_NAMES = {"nrt": ["gsmap_nrt.{ymd}.{hh}00.dat.gz"], "gauge": ["gsmap_gauge.{ymd}.{hh}00.dat.gz"]}
 _last_request = [0.0]
 _throttle_lock = threading.Lock()
+STATS = {"requests": 0, "files": 0, "cached_days": 0}          # what a run asked of the server (reported at the end)
+_stats_lock = threading.Lock()
 
 
 def _throttle(interval=None):
     """Keep at least `interval` seconds between two requests, whatever the number of threads."""
     interval = HTTP_INTERVAL if interval is None else interval
+    with _stats_lock:
+        STATS["requests"] += 1
     with _throttle_lock:
         wait = _last_request[0] + interval - time.monotonic()
         if wait > 0:
@@ -346,6 +350,8 @@ def fetch_day(client, day, cache_dir, places=(), live=False, product="nrt"):
     ids = [p.id for p in places]
     s, c, hours, tsm, tsx = load_day(path, ids, product)
     if hours.all():
+        with _stats_lock:
+            STATS["cached_days"] += 1
         return s, c, hours, tsm, tsx
     files = client.day_files(day)
     todo = [h for h in sorted(files) if not hours[h]]
@@ -371,6 +377,8 @@ def fetch_day(client, day, cache_dir, places=(), live=False, product="nrt"):
             tsm[h, k], tsx[h, k] = p.stats(a)
         hours[h] = True
         new += 1
+    with _stats_lock:
+        STATS["files"] += new
     print(f"{day}: {hours.sum()}/24 hourly files ({new} new" + (f", {missing} not on the server yet" if missing else "") + ")",
           flush=True)
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
@@ -596,6 +604,7 @@ def main(argv=None):
     ap.add_argument("--demo", action="store_true", help="synthetic data instead of downloading (layout check only)")
     ap.add_argument("--list", metavar="PATH", help="print the server folder PATH and exit (to find the data layout)")
     a = ap.parse_args(argv)
+    STATS.update(requests=0, files=0, cached_days=0)
 
     user = os.environ.get("GSMAP_USER", "").strip()          # pasted secrets often carry a trailing newline or space
     pw = os.environ.get("GSMAP_PASSWORD", "").strip()
@@ -722,6 +731,8 @@ def main(argv=None):
             # no minimum of hours: the cells need one valid hour, the day is flagged partial
             today_entry = {"date": day, "mm": daily_mm(s, c, 1), "hours": int(hours.sum()), "have": hours, "partial": True,
                            "in_progress": True, "tsm": tsm, "tsx": tsx}
+        note(f"fetched {STATS['files']} hourly files with {STATS['requests']} HTTPS requests; "
+             f"{STATS['cached_days']} of {len(days) + len(extra)} days came complete from the cache")
         keep = {day_cache(a.cache_dir, d).name for d in days + extra}
         for old in Path(a.cache_dir).glob("day_*.npz"):          # the cache only ever holds the current window
             if old.name not in keep:
