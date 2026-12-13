@@ -190,6 +190,22 @@ def probe_index(root, relative=("", "realtime_ver/", "realtime_ver/v8/", "realti
     return lines
 
 
+def probe_walk(root, start, depth=6):
+    """Follow the newest folder at each level of an index (they are sorted by name), from `start`, down to the files. One
+    line per level: status, URL, number of links and the first and last few."""
+    url, lines = root.rstrip("/") + "/" + start, []
+    for _ in range(depth):
+        code, _, text = http_peek(url, limit=300000)
+        links = [l for l in re.findall(r'href="([^"?#]+)"', text) if not l.startswith(("/", "http", "."))]
+        shown = links if len(links) <= 12 else links[:6] + ["..."] + links[-6:]
+        lines.append(f"{code or 'no connection'} {url} ({len(links)} links) {' '.join(shown)}")
+        folders = [l for l in links if l.endswith("/")]
+        if code != 200 or not folders:
+            break
+        url += folders[-1]
+    return lines
+
+
 class Http:
     """Hourly files over HTTPS. There is no folder listing, so every hour of a day is a candidate URL; a file that is not
     there (yet) answers 404 and download() gives None."""
@@ -603,8 +619,10 @@ def main(argv=None):
         print(("OK: " + a.http_root + "/" + layout[0] + "/<yyyy>/<mm>/<dd>/" + layout[1]) if layout else
               "no hourly file found: JAXA's HTTPS service did not answer for any of these URLs")
         if a.probe_index:
-            for line in probe_index(a.http_root):
+            for line in probe_index(a.http_root, relative=("realtime_ver/v9/",)):
                 note("index: " + line)
+            for start in ("realtime_ver/v8/hourly/", "realtime_ver/v9/hourly/", "realtime_ver/v8/hourly_G/"):
+                note("walk: " + " || ".join(probe_walk(a.http_root, start)))
         return 0 if layout else 1
 
     regions = a.assets / "regions.geojson" if a.assets else None

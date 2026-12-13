@@ -270,3 +270,16 @@ def test_probe_index_shows_the_links_of_the_index_pages(site, capsys):
     assert f"200 text/html {s.root}/ links: hourly/ v8/" in out                  # the sort link is left out
     assert "text: <html>nothing but text here</html>" in out
     assert "404" in out and "no connection" not in out
+
+
+def test_probe_walk_follows_the_newest_folder_down_to_the_files(site):
+    idx = {"/rainmap/hourly/": b'<a href="../">../</a><a href="2025/">2025/</a><a href="2026/">2026/</a>',
+           "/rainmap/hourly/2026/": b'<a href="11/">11/</a><a href="12/">12/</a>',
+           "/rainmap/hourly/2026/12/": b'<a href="/up">up</a><a href="12/">12/</a><a href="13/">13/</a>',
+           "/rainmap/hourly/2026/12/13/": b'<a href="gsmap_nrt.20261213.0000.dat.gz">f</a><a href="gsmap_nrt.20261213.0100.dat.gz">f</a>'}
+    s = site({}, indexes=idx)
+    lines = gsmap.probe_walk(s.root, "hourly/")
+    assert [l.split()[0] for l in lines] == ["200"] * 4
+    assert lines[0].endswith("2025/ 2026/") and lines[2].endswith("12/ 13/")             # absolute and parent links are left out
+    assert "gsmap_nrt.20261213.0100.dat.gz" in lines[3] and s.root + "/hourly/2026/12/13/" in lines[3]
+    assert gsmap.probe_walk(s.root, "nothing/")[0].startswith("404")
