@@ -1,0 +1,21 @@
+name: Probe JAXA HTTPS
+
+# A few requests that show where the hourly files are on JAXA's temporary HTTPS service (the answers are annotations on
+# the run). Takes no secrets and downloads no data.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python gsmap.py --probe --probe-index

@@ -24,9 +24,9 @@ def gz_hour(h):
 class Site:
     """A local web server. files: {url path: bytes}. head_status: answer HEAD with this status (e.g. 405)."""
 
-    def __init__(self, files, head_status=None):
+    def __init__(self, files, head_status=None, indexes=None):
         outer = self
-        self.files, self.log, self.head_status = files, [], head_status
+        self.files, self.log, self.head_status, self.indexes = files, [], head_status, indexes or {}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -37,6 +37,13 @@ class Site:
                                   "auth": self.headers.get("Authorization")})
                 if head and outer.head_status:
                     return self.send_response(outer.head_status), self.end_headers()
+                if self.path in outer.indexes:                   # an index page that does exist
+                    body = outer.indexes[self.path]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    return self.wfile.write(body)
                 if self.path.endswith("/"):                      # no directory listing
                     return self.send_response(403), self.end_headers()
                 body = outer.files.get(self.path)
@@ -253,3 +260,13 @@ def test_the_tests_cannot_reach_the_real_service():
     """conftest.py points every test away from JAXA unless it names a local server itself."""
     import os
     assert os.environ["GSMAP_SOURCE"] == "ftp" and "127.0.0.1" in os.environ["GSMAP_HTTP_ROOT"]
+
+
+def test_probe_index_shows_the_links_of_the_index_pages(site, capsys):
+    s = site({}, indexes={"/rainmap/": b'<html><a href="hourly/">hourly/</a> <a href="v8/">v8/</a><a href="?C=N">sort</a></html>',
+                          "/rainmap/hourly/": b"<html>nothing but text here</html>"})
+    assert gsmap.main(["--probe", "--probe-index", "--today", str(TODAY), "--http-root", s.root]) == 1
+    out = capsys.readouterr().out
+    assert f"200 text/html {s.root}/ links: hourly/ v8/" in out                  # the sort link is left out
+    assert "text: <html>nothing but text here</html>" in out
+    assert "404" in out and "no connection" not in out

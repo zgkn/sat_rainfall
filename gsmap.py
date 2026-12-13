@@ -164,6 +164,32 @@ def find_http_layout(root, dirs, product, ref_day, hours=(12, 3), names=None):
     return None, tried
 
 
+def http_peek(url, limit=20000, timeout=30):
+    """(status, content type, first `limit` bytes as text) of a GET; status None when the server cannot be reached."""
+    _throttle()
+    req = urllib.request.Request(url, headers={"User-Agent": HTTP_USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.headers.get("Content-Type", ""), r.read(limit).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, (e.headers.get("Content-Type", "") if e.headers else ""), ""
+    except (urllib.error.URLError, OSError, socket.timeout) as e:
+        return None, "", str(e)
+
+
+def probe_index(root, relative=("", "realtime_ver/", "realtime_ver/v8/", "realtime/", "hourly/", "v8/hourly/")):
+    """What do the index pages around the top folder show? One line each: status, type and the links on the page."""
+    urls = [root.rstrip("/") + "/" + r for r in relative]
+    urls += [root.rstrip("/").rsplit("/", 1)[0] + "/"]                         # the folder above it
+    lines = []
+    for url in urls:
+        code, ctype, text = http_peek(url)
+        links = re.findall(r'href="([^"?#]+)"', text)[:40]
+        shown = ("links: " + " ".join(links)) if links else ("text: " + " ".join(text.split())[:200] if text else "")
+        lines.append(f"{code or 'no connection'} {ctype.split(';')[0]} {url} {shown}".strip())
+    return lines
+
+
 class Http:
     """Hourly files over HTTPS. There is no folder listing, so every hour of a day is a candidate URL; a file that is not
     there (yet) answers 404 and download() gives None."""
@@ -529,6 +555,7 @@ def main(argv=None):
     ap.add_argument("--http-name", default=os.environ.get("GSMAP_HTTP_NAME"),
                     help="file name of an hourly file over HTTPS, with {ymd} and {hh}, e.g. gsmap_nrt.{ymd}.{hh}00.dat.gz")
     ap.add_argument("--probe", action="store_true", help="only report which HTTPS URLs answer (to find the layout), then exit")
+    ap.add_argument("--probe-index", action="store_true", help="with --probe: also show the index pages around the top folder")
     ap.add_argument("--host", default=os.environ.get("GSMAP_HOST", HOST), help="FTP server")
     ap.add_argument("--remote-dir", default=os.environ.get("GSMAP_REMOTE_DIRS"),
                     help="comma-separated hourly base folder(s) on the server, replacing the built-in guesses")
@@ -575,6 +602,9 @@ def main(argv=None):
             print(f"{code or 'no connection':>13}  {url}")
         print(("OK: " + a.http_root + "/" + layout[0] + "/<yyyy>/<mm>/<dd>/" + layout[1]) if layout else
               "no hourly file found: JAXA's HTTPS service did not answer for any of these URLs")
+        if a.probe_index:
+            for line in probe_index(a.http_root):
+                note("index: " + line)
         return 0 if layout else 1
 
     regions = a.assets / "regions.geojson" if a.assets else None
