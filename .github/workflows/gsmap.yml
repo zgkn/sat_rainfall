@@ -11,6 +11,11 @@ on:
         type: choice
         options: [nrt, gauge]
         default: nrt
+      source:
+        description: "auto = JAXA's HTTPS service (no account), FTP when it does not answer; or force one of them"
+        type: choice
+        options: [auto, https, ftp]
+        default: auto
       demo:
         description: "Synthetic data, no JAXA download (layout check only; never deployed)"
         type: boolean
@@ -95,13 +100,15 @@ jobs:
 
       - name: Download GSMaP and build the site
         env:
+          # only needed for the FTP fallback; JAXA's HTTPS service takes no account. Used by this step alone.
           GSMAP_USER: ${{ secrets.GSMAP_USER }}
           GSMAP_PASSWORD: ${{ secrets.GSMAP_PASSWORD }}
           DAYS: ${{ inputs.days || '7' }}
           PRODUCT: ${{ inputs.product || 'nrt' }}
+          SOURCE: ${{ inputs.source || 'auto' }}
           DEMO: ${{ inputs.demo && '--demo' || '' }}
         # --include-today only feeds summary.json (the day in progress); the page is built from complete days as before
-        run: python gsmap.py --days "$DAYS" --product "$PRODUCT" $DEMO --include-today --assets model_forecast --out site --publish-dir publish
+        run: python gsmap.py --days "$DAYS" --product "$PRODUCT" --source "$SOURCE" $DEMO --include-today --assets model_forecast --out site --publish-dir publish
 
       - name: Check the output
         run: |

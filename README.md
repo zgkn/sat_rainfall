@@ -5,11 +5,12 @@ Weekly satellite rainfall for **southeast Asia and Japan** (84-156E, 12S-50N, th
 **JAXA GSMaP** hourly rain, averages it per UTC day, and publishes an interactive map on GitHub Pages.
 
 ```
-export GSMAP_USER=...  GSMAP_PASSWORD=...
 pip install -r requirements.txt
 python gsmap.py --assets ../model_forecast        # -> site/   (--assets: coastlines and the areas of the time series)
 python -m http.server -d site                      # open http://localhost:8000
-python gsmap.py --demo                             # synthetic data, no account: checks the layout only
+python gsmap.py --demo                             # synthetic data: checks the layout only
+python gsmap.py --probe                            # which JAXA HTTPS URLs answer (no download)
+python gsmap.py --source ftp                       # the registered FTP service instead (GSMAP_USER, GSMAP_PASSWORD)
 python gsmap.py --include-today --publish-dir publish --assets ../model_forecast   # + the files of the `data` branch
 ```
 
@@ -30,7 +31,7 @@ python gsmap.py --include-today --publish-dir publish --assets ../model_forecast
 
 | Trigger | What runs |
 |---|---|
-| **Run workflow** (Actions tab) | tests, download, build. Inputs: number of days, `nrt` or `gauge`, `demo` |
+| **Run workflow** (Actions tab) | tests, download, build. Inputs: number of days, `nrt` or `gauge`, `source` (`auto`, `https`, `ftp`), `demo` |
 | Daily at 05:17 UTC | the same, so the page always shows the last full week |
 | Every 3 hours (minute 47) | the same, so the `data` branch follows the day in progress |
 | Push to any branch | tests only |
@@ -43,11 +44,12 @@ because they all write the `data` branch. Because of the 3-hourly schedule the p
 
 ### One-time setup
 
-1. **JAXA account** (free): register at <https://sharaku.eorc.jaxa.jp/GSMaP/registration.html>; JAXA emails an FTP user
-   name and password for `hokusai.eorc.jaxa.jp`. Follow JAXA's data policy and keep the credit on the page.
-2. Repository **Settings -> Secrets and variables -> Actions**: add `GSMAP_USER` and `GSMAP_PASSWORD`.
-3. **Settings -> Pages -> Source: GitHub Actions**.
-4. Actions tab -> *Weekly GSMaP rainfall* -> **Run workflow**.
+1. **Nothing to register** while JAXA's HTTPS service is used (see *Data*). The FTP service needs a free JAXA account
+   (<https://sharaku.eorc.jaxa.jp/GSMaP/registration.html>, user name and password for `hokusai.eorc.jaxa.jp`): add them as
+   the repository secrets `GSMAP_USER` and `GSMAP_PASSWORD` (**Settings -> Secrets and variables -> Actions**) to keep
+   the FTP fallback working. Follow JAXA's data policy and keep the credit on the page.
+2. **Settings -> Pages -> Source: GitHub Actions**.
+3. Actions tab -> *Weekly GSMaP rainfall* -> **Run workflow**.
 
 ## The `data` branch: results as files
 
@@ -73,6 +75,27 @@ tools can read the latest rainfall without parsing the page. Read it raw, for ex
 
 ## Data
 
+### Where the files come from
+
+JAXA suspended public access to its dissemination system after an unauthorized-access incident and now serves GSMaP
+through a **temporary HTTPS copy**: `https://ghrsst.jaxa.jp/nrt/gsmap/rainmap/` (no account, about one week kept, little
+capacity, "please do not put a heavy load on it"; the folders below the top one are those of the FTP service). It may be
+withdrawn when the old service is restored. `--source` chooses:
+
+* `auto` (default): HTTPS when it answers, otherwise FTP when `GSMAP_USER` and `GSMAP_PASSWORD` are set.
+* `https`, `ftp`: only that one. The workflow has the same choice as an input.
+
+Over HTTPS the script is deliberately gentle: it asks for a file only when the hour is missing from the cache (a run
+usually fetches nothing or a few hours), at most one request every 0.3 s over 2 workers, never lists folders (the service
+only answers complete URLs), and stops asking for later hours of the day in progress after two that are not there yet.
+The first run, or a run after the cache was lost, fetches the whole week once (about 170 files). Because only about a week is kept, a day
+older than that can only come from the cache. The layout below the top folder is tried in a few places
+(`REMOTE_DIRS`, file names `gsmap_nrt.<yyyymmdd>.<hh>00.dat.gz`); **`python gsmap.py --probe` shows which URLs answer** and the
+workflow log prints every URL it tried when none does. `--http-root`, `--remote-dir` and `--http-name` change where it
+looks (also as `GSMAP_HTTP_ROOT`, `GSMAP_REMOTE_DIRS`, `GSMAP_HTTP_NAME`).
+
+### The files
+
 `gsmap.py` reads the hourly binary files: 3600 x 1200 little-endian float32, 0.1 degree, 60N-60S, row 0 = north,
 rain rate in mm/h, negative = missing. A file with the wrong size or implausible values is rejected rather than plotted.
 
@@ -81,9 +104,9 @@ rain rate in mm/h, negative = missing. A file with the wrong size or implausible
   out; the header of each day shows the file count. Missing hours are retried on the next run.
 * Hours are labelled with the time stamp of the JAXA file (`HH00`, UTC). The cache of a day holds the sums and the hourly
   series of every area (also the combined ones), so changing the list of areas makes the next run download the week again.
-* The hourly files are found as `<dir>/YYYY/MM/DD/gsmap_*.YYYYMMDD.HH00*.dat[.gz]` in a few candidate folders
-  (`REMOTE_DIRS` in `gsmap.py`); the first of them worked on JAXA's server in the test run. If JAXA moves them and a run
-  says *no usable days*, look at the real tree and point the script at it:
+* Over FTP the hourly files are found as `<dir>/YYYY/MM/DD/gsmap_*.YYYYMMDD.HH00*.dat[.gz]` in a few candidate folders
+  (`REMOTE_DIRS` in `gsmap.py`); the first of them worked on JAXA's FTP server. If it moves and a run says *no usable
+  days*, look at the real tree and point the script at it:
 
   ```
   python gsmap.py --list /                        # then --list /realtime, ...
@@ -93,7 +116,9 @@ rain rate in mm/h, negative = missing. A file with the wrong size or implausible
 ## Tests
 
 `python -m pytest -q` covers the binary parsing and cropping (a marked cell lands where it should), the daily mean,
-the cache and partial-day logic, file-name matching, the area weights (exact fractions, holes, missing data, combined
+the cache and partial-day logic, file-name matching, the HTTPS source against a local server (layout discovery, 404 = not
+published yet, no directory listing, one request at a time at a limited rate, no credentials sent, fallback to FTP; the
+tests never contact JAXA), the area weights (exact fractions, holes, missing data, combined
 areas), the whole build with a fake server, `summary.json` and the files of the `data` branch (values, today as a partial
 day, nulls, the page left unchanged, no credentials in any file or message), and the build output. None of them needs network access; the region test reads
 `$MODEL_FORECAST_DIR/regions.geojson` (default `../model_forecast`) and is skipped without it.

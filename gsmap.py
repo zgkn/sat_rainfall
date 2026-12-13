@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Download JAXA GSMaP hourly rain for the past week, average it per UTC day and build a small website.
 
-    export GSMAP_USER=...  GSMAP_PASSWORD=...        # free JAXA registration, see README
-    python gsmap.py                                   # last 7 complete UTC days -> site/
+    python gsmap.py                                   # last 7 complete UTC days -> site/ (HTTPS, no account needed)
+    python gsmap.py --source ftp                      # the registered FTP service (GSMAP_USER, GSMAP_PASSWORD), when it is back
     python gsmap.py --demo                            # synthetic data, no account needed (layout check only)
     python -m http.server -d site
 
@@ -22,7 +22,10 @@ import re
 import shutil
 import socket
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -78,6 +81,101 @@ def parse_hourly(raw):
     if nz.size and (nz.max() > 1000 or np.median(nz) < 1e-6):   # junk values: wrong byte order or layout
         raise ValueError("implausible rain rates: the file is not little-endian float32")
     return a
+
+
+# ---- JAXA HTTPS (temporary alternative while the FTP / dissemination service is suspended) ---------------------
+# No account is needed. The server only answers complete URLs (no folder listing), keeps about a week, has little capacity
+# and asks users not to load it heavily: one request every HTTP_INTERVAL seconds in total, and only hours that are missing.
+HTTP_ROOT = "https://ghrsst.jaxa.jp/nrt/gsmap/rainmap"
+HTTP_USER_AGENT = "sat-rainfall-workflow/1.0 (GSMaP NRT hourly files, low request rate)"
+HTTP_INTERVAL = 0.3
+HTTP_NAMES = {"nrt": ["gsmap_nrt.{ymd}.{hh}00.dat.gz", "gsmap_nrt.{ymd}.{hh}00.dat"],
+              "gauge": ["gsmap_gauge.{ymd}.{hh}00.dat.gz", "gsmap_gauge.{ymd}.{hh}00.dat"]}
+_last_request = [0.0]
+_throttle_lock = threading.Lock()
+
+
+def _throttle(interval=None):
+    """Keep at least `interval` seconds between two requests, whatever the number of threads."""
+    interval = HTTP_INTERVAL if interval is None else interval
+    with _throttle_lock:
+        wait = _last_request[0] + interval - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _last_request[0] = time.monotonic()
+
+
+def http_url(root, folder, name, day, hour):
+    return (f"{root.rstrip('/')}/{folder.strip('/')}/{day:%Y}/{day:%m}/{day:%d}/"
+            f"{name.format(ymd=f'{day:%Y%m%d}', hh=f'{hour:02d}')}")
+
+
+def _http_status(url, timeout=30):
+    """Status of a URL (200/206: the file is there), None when the server cannot be reached. HEAD, or a one-byte GET for
+    servers that refuse HEAD."""
+    for method in ("HEAD", "GET"):
+        _throttle()
+        headers = {"User-Agent": HTTP_USER_AGENT}
+        if method == "GET":
+            headers["Range"] = "bytes=0-0"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method=method, headers=headers), timeout=timeout) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            if method == "HEAD" and e.code in (403, 405, 501):
+                continue
+            return e.code
+        except (urllib.error.URLError, OSError, socket.timeout):
+            return None
+    return None
+
+
+def find_http_layout(root, dirs, product, ref_day, hours=(12, 3), names=None):
+    """Which folder and file name does the server use? Asks for an hourly file of `ref_day` (a day that must be there) in
+    every candidate place. Returns ((folder, name template) or None, [(url, status)] of every request made)."""
+    tried = []
+    for h in hours:
+        for d in dirs:
+            for name in (names or HTTP_NAMES[product]):
+                url = http_url(root, d, name, ref_day, h)
+                code = _http_status(url)
+                tried.append((url, code))
+                if code in (200, 206):
+                    return (d.strip("/"), name), tried
+    return None, tried
+
+
+class Http:
+    """Hourly files over HTTPS. There is no folder listing, so every hour of a day is a candidate URL; a file that is not
+    there (yet) answers 404 and download() gives None."""
+
+    def __init__(self, root, folder, name):
+        self.root, self.folder, self.name = root, folder, name
+
+    def day_files(self, day):
+        return {h: http_url(self.root, self.folder, self.name, day, h) for h in range(24)}
+
+    def download(self, url):
+        last = None
+        for i in range(3):
+            _throttle()
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": HTTP_USER_AGENT})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    raw = r.read()
+                return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 404):                        # not published (yet)
+                    return None
+                last = e
+                time.sleep(15 if e.code == 429 else 2 * (i + 1))        # too many requests / server trouble: back off
+            except (urllib.error.URLError, OSError, EOFError, socket.timeout) as e:
+                last = e
+                time.sleep(2 * (i + 1))
+        raise last
+
+    def close(self):
+        pass
 
 
 # ---- FTP -------------------------------------------------------------------------------------------------
@@ -172,9 +270,13 @@ def load_day(path, ids):
     return np.zeros((NY, NX), np.float32), np.zeros((NY, NX), np.uint8), np.zeros(24, bool), nan, nan.copy()
 
 
-def fetch_day(client, day, cache_dir, places=()):
+def fetch_day(client, day, cache_dir, places=(), live=False):
     """Add every hour of `day` that is not cached yet. Returns (sum, cnt, hours, mean series, max series) and writes the
-    cache. The series are (24, n places) hourly rain rates in mm/h."""
+    cache. The series are (24, n places) hourly rain rates in mm/h.
+
+    A client may answer None for an hour that is not on the server. Then the server is not asked for every later hour:
+    the day in progress (`live`) stops after 2 hours in a row that are missing (the newest hour has not been published),
+    other days after 6 (a day the server no longer keeps would otherwise cost 24 requests on every run)."""
     path = day_cache(cache_dir, day)
     ids = [p.id for p in places]
     s, c, hours, tsm, tsx = load_day(path, ids)
@@ -182,9 +284,18 @@ def fetch_day(client, day, cache_dir, places=()):
         return s, c, hours, tsm, tsx
     files = client.day_files(day)
     todo = [h for h in sorted(files) if not hours[h]]
+    new = missing = run = 0
     for h in todo:
         try:
-            a = parse_hourly(client.download(files[h]))
+            raw = client.download(files[h])
+            if raw is None:                                     # not on the server (yet)
+                missing += 1
+                run += 1
+                if run >= (2 if live else 6):
+                    break
+                continue
+            run = 0
+            a = parse_hourly(raw)
         except Exception as e:
             warn(f"{day} {h:02d}Z: {files[h]}: {e}")
             continue
@@ -194,7 +305,9 @@ def fetch_day(client, day, cache_dir, places=()):
         for k, p in enumerate(places):
             tsm[h, k], tsx[h, k] = p.stats(a)
         hours[h] = True
-    print(f"{day}: {hours.sum()}/24 hourly files ({len(todo)} new, {len(files)} on the server)", flush=True)
+        new += 1
+    print(f"{day}: {hours.sum()}/24 hourly files ({new} new" + (f", {missing} not on the server yet" if missing else "") + ")",
+          flush=True)
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, sum=s, cnt=c, hours=hours, tsm=tsm, tsx=tsx, ids=np.array(ids))
     return s, c, hours, tsm, tsx
@@ -389,12 +502,20 @@ def main(argv=None):
     ap.add_argument("--end", type=dt.date.fromisoformat, help="last day, YYYY-MM-DD (default: yesterday, UTC)")
     ap.add_argument("--product", choices=list(REMOTE_DIRS), default="nrt",
                     help="nrt = GSMaP_NRT (default); gauge = gauge-adjusted GSMaP_Gauge_NRT")
-    ap.add_argument("--host", default=os.environ.get("GSMAP_HOST", HOST))
+    ap.add_argument("--source", choices=["auto", "https", "ftp"], default=os.environ.get("GSMAP_SOURCE", "auto"),
+                    help="https = JAXA's HTTPS service, no account (temporary alternative); ftp = the registered FTP service "
+                         "(GSMAP_USER, GSMAP_PASSWORD); auto (default) = https, and ftp when https does not answer")
+    ap.add_argument("--http-root", default=os.environ.get("GSMAP_HTTP_ROOT", HTTP_ROOT),
+                    help=f"top folder of the HTTPS service (default {HTTP_ROOT})")
+    ap.add_argument("--http-name", default=os.environ.get("GSMAP_HTTP_NAME"),
+                    help="file name of an hourly file over HTTPS, with {ymd} and {hh}, e.g. gsmap_nrt.{ymd}.{hh}00.dat.gz")
+    ap.add_argument("--probe", action="store_true", help="only report which HTTPS URLs answer (to find the layout), then exit")
+    ap.add_argument("--host", default=os.environ.get("GSMAP_HOST", HOST), help="FTP server")
     ap.add_argument("--remote-dir", default=os.environ.get("GSMAP_REMOTE_DIRS"),
                     help="comma-separated hourly base folder(s) on the server, replacing the built-in guesses")
     ap.add_argument("--min-hours", type=int, default=18,
                     help="a day needs this many hourly files, and a cell this many valid hours (default 18)")
-    ap.add_argument("--workers", type=int, default=3, help="parallel FTP connections (default 3)")
+    ap.add_argument("--workers", type=int, default=None, help="days fetched in parallel (default 2 over HTTPS, 3 over FTP)")
     ap.add_argument("--cache-dir", type=Path, default=HERE / "cache")
     ap.add_argument("--assets", type=Path, help="folder holding coastlines.geojson (a model_forecast checkout)")
     ap.add_argument("--out", type=Path, default=HERE / "site")
@@ -428,6 +549,15 @@ def main(argv=None):
         print("\n".join(c.list_dir(a.list)))
         return 0
 
+    names = [a.http_name] if a.http_name else None
+    if a.probe:
+        layout, tried = find_http_layout(a.http_root, dirs, a.product, today - dt.timedelta(days=1), names=names)
+        for url, code in tried:
+            print(f"{code or 'no connection':>13}  {url}")
+        print(("OK: " + a.http_root + "/" + layout[0] + "/<yyyy>/<mm>/<dd>/" + layout[1]) if layout else
+              "no hourly file found: JAXA's HTTPS service did not answer for any of these URLs")
+        return 0 if layout else 1
+
     regions = a.assets / "regions.geojson" if a.assets else None
     if regions is not None and not regions.exists():
         warn(f"{regions} not found: only the Singapore box gets a time series")
@@ -445,19 +575,38 @@ def main(argv=None):
             today_entry = demo_partial(shown.pop(), 7)
         result = shown
     else:
-        if not (user and pw):
-            sys.exit("GSMAP_USER and GSMAP_PASSWORD are not set (register free at "
-                     "https://sharaku.eorc.jaxa.jp/GSMaP/registration.html), or use --demo")
+        make_client, how = None, ""
+        if a.source in ("auto", "https"):
+            layout, tried = find_http_layout(a.http_root, dirs, a.product, today - dt.timedelta(days=1), names=names)
+            if layout:
+                folder, name = layout
+                make_client, how = (lambda: Http(a.http_root, folder, name)), f"HTTPS {a.http_root}/{folder}"
+                if (today - days[0]).days > 7:
+                    warn("the HTTPS service keeps about a week: days older than that can only come from the cache")
+            else:
+                why = "; ".join(f"{u} -> {c or 'no connection'}" for u, c in tried[:6])
+                if a.source == "https":
+                    sys.exit(f"no hourly file found over HTTPS. Tried: {why}. Check the layout with: python gsmap.py --probe "
+                             f"(--http-root, --remote-dir and --http-name change where it looks)")
+                warn(f"the HTTPS service did not answer ({why})" + ("; trying FTP" if user and pw else ""))
+        if make_client is None:
+            if not (user and pw):
+                sys.exit("no data source: the HTTPS service did not answer, and there is no FTP account (GSMAP_USER and "
+                         "GSMAP_PASSWORD, free registration at https://sharaku.eorc.jaxa.jp/GSMaP/registration.html). "
+                         "Check the HTTPS layout with: python gsmap.py --probe")
+            make_client, how = (lambda: Ftp(a.host, user, pw, dirs)), f"FTP {a.host}"
+        print(f"source: {how}", flush=True)
+        workers = a.workers or (2 if how.startswith("HTTPS") else 3)
 
         def one(day):
-            c = Ftp(a.host, user, pw, dirs)
+            c = make_client()
             try:
-                return fetch_day(c, day, a.cache_dir, places)
+                return fetch_day(c, day, a.cache_dir, places, live=day >= today)
             finally:
                 c.close()
 
         try:
-            with ThreadPoolExecutor(max(1, a.workers)) as pool:
+            with ThreadPoolExecutor(max(1, workers)) as pool:
                 fetched = list(pool.map(one, days))
         except ftplib.error_perm as e:
             if str(e).startswith("530"):
@@ -487,8 +636,8 @@ def main(argv=None):
             if old.name not in keep:
                 old.unlink()
         if not result:
-            sys.exit(f"no usable days. Check the account and the server layout: python gsmap.py --list / "
-                     f"(tried {', '.join(dirs)})")
+            sys.exit(f"no usable days from {how}. Check the layout (python gsmap.py --probe, or --list / for FTP; tried "
+                     f"{', '.join(dirs)})")
     write_site(a.out, result, site_places, a.product, a.demo, a.assets, columns=places)
     if a.publish_dir:
         summary = build_summary(result + ([today_entry] if today_entry else []), places, a.product, a.demo)
