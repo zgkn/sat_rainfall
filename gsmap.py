@@ -64,10 +64,29 @@ COLORS = ["#cde2fb", "#b7d3f6", "#9ec5f4", "#86b6ef", "#5598e7", "#3987e5", "#2a
 MISSING_U16 = 65535
 
 
+def _annotation(kind, msg):
+    """A GitHub Actions annotation: shown on the run page and readable through the API without the job log."""
+    one_line = " ".join(str(msg).split()).replace("%", "%25")
+    print(f"::{kind} title=gsmap::{one_line}", flush=True)
+
+
 def warn(msg):
     print(f"WARNING: {msg}", file=sys.stderr, flush=True)
     if os.environ.get("GITHUB_ACTIONS"):
-        print(f"::warning title=gsmap::{msg}", flush=True)
+        _annotation("warning", msg)
+
+
+def note(msg):
+    print(msg, flush=True)
+    if os.environ.get("GITHUB_ACTIONS"):
+        _annotation("notice", msg)
+
+
+def die(msg):
+    """Stop with a message (also an error annotation in GitHub Actions)."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        _annotation("error", msg)
+    sys.exit(msg)
 
 
 # ---- reading one hourly file -----------------------------------------------------------------------------
@@ -544,7 +563,7 @@ def main(argv=None):
 
     if a.list is not None:
         if not (user and pw):
-            sys.exit("set GSMAP_USER and GSMAP_PASSWORD first")
+            die("set GSMAP_USER and GSMAP_PASSWORD first")
         c = Ftp(a.host, user, pw, dirs)
         print("\n".join(c.list_dir(a.list)))
         return 0
@@ -564,7 +583,7 @@ def main(argv=None):
     site_places = areas.load_places(GRID, regions)
     joined, missing = areas.combined_places(site_places)
     if missing and a.publish_dir:
-        sys.exit(f"cannot publish the data branch files: areas {', '.join(missing)} are missing (use --assets "
+        die(f"cannot publish the data branch files: areas {', '.join(missing)} are missing (use --assets "
                  f"<model_forecast checkout> for regions.geojson)")
     places = site_places + joined           # the cache and summary.json carry the combined areas, the site does not
     today_entry = None
@@ -584,18 +603,18 @@ def main(argv=None):
                 if (today - days[0]).days > 7:
                     warn("the HTTPS service keeps about a week: days older than that can only come from the cache")
             else:
-                why = "; ".join(f"{u} -> {c or 'no connection'}" for u, c in tried[:6])
+                why = "; ".join(f"{u} -> {c or 'no connection'}" for u, c in tried[:8])
                 if a.source == "https":
-                    sys.exit(f"no hourly file found over HTTPS. Tried: {why}. Check the layout with: python gsmap.py --probe "
+                    die(f"no hourly file found over HTTPS. Tried: {why}. Check the layout with: python gsmap.py --probe "
                              f"(--http-root, --remote-dir and --http-name change where it looks)")
                 warn(f"the HTTPS service did not answer ({why})" + ("; trying FTP" if user and pw else ""))
         if make_client is None:
             if not (user and pw):
-                sys.exit("no data source: the HTTPS service did not answer, and there is no FTP account (GSMAP_USER and "
+                die("no data source: the HTTPS service did not answer, and there is no FTP account (GSMAP_USER and "
                          "GSMAP_PASSWORD, free registration at https://sharaku.eorc.jaxa.jp/GSMaP/registration.html). "
                          "Check the HTTPS layout with: python gsmap.py --probe")
             make_client, how = (lambda: Ftp(a.host, user, pw, dirs)), f"FTP {a.host}"
-        print(f"source: {how}", flush=True)
+        note(f"source: {how}")
         workers = a.workers or (2 if how.startswith("HTTPS") else 3)
 
         def one(day):
@@ -610,7 +629,7 @@ def main(argv=None):
                 fetched = list(pool.map(one, days))
         except ftplib.error_perm as e:
             if str(e).startswith("530"):
-                sys.exit(f"JAXA rejected the login ({e}). Check GSMAP_USER / GSMAP_PASSWORD: use exactly the user name and "
+                die(f"JAXA rejected the login ({e}). Check GSMAP_USER / GSMAP_PASSWORD: use exactly the user name and "
                          f"password from JAXA's registration email, with no quotes or spaces. "
                          f"Test: curl -u 'USER:PASSWORD' ftp://{a.host}/")
             raise
@@ -636,7 +655,7 @@ def main(argv=None):
             if old.name not in keep:
                 old.unlink()
         if not result:
-            sys.exit(f"no usable days from {how}. Check the layout (python gsmap.py --probe, or --list / for FTP; tried "
+            die(f"no usable days from {how}. Check the layout (python gsmap.py --probe, or --list / for FTP; tried "
                      f"{', '.join(dirs)})")
     write_site(a.out, result, site_places, a.product, a.demo, a.assets, columns=places)
     if a.publish_dir:
@@ -646,4 +665,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as e:                  # an unexpected error is an annotation too, not only a traceback in the log
+        if os.environ.get("GITHUB_ACTIONS"):
+            _annotation("error", f"{type(e).__name__}: {e}")
+        raise

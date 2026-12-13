@@ -199,3 +199,18 @@ def test_a_day_with_few_files_is_left_out_but_the_rest_is_kept(monkeypatch, tmp_
     with pytest.raises(SystemExit) as e:
         gsmap.main(["--end", "2026-11-09", "--out", str(tmp_path / "s"), "--cache-dir", str(tmp_path / "c")])
     assert "no usable days" in str(e.value)
+
+
+def test_failures_and_the_source_are_annotations_in_github_actions(monkeypatch, capsys):
+    """A failed run must be explainable from its annotations, which can be read without the job log."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(SystemExit):
+        gsmap.die("no data: tried http://x/y (404)\nsecond line, 100% sure")
+    gsmap.note("source: HTTPS http://x")
+    out = capsys.readouterr().out
+    assert "::error title=gsmap::no data: tried http://x/y (404) second line, 100%25 sure" in out
+    assert "::notice title=gsmap::source: HTTPS http://x" in out
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    with pytest.raises(SystemExit):
+        gsmap.die("plain")
+    assert "::error" not in capsys.readouterr().out
