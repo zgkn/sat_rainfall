@@ -1,0 +1,67 @@
+name: Test plot of today
+
+# Plots the rain of the UTC day in progress (or --day) from JAXA's HTTPS files and publishes the picture and a report to the
+# branch `test-today` (one force-pushed commit), to check that a map of a day that is not complete can be drawn. Nothing of
+# the page or the `data` branch is touched, and no secret is used. The run fails when the map could not be drawn.
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "UTC day to plot, YYYY-MM-DD (blank = today)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write           # only for the `test-today` branch
+
+concurrency:
+  group: plot-today
+  cancel-in-progress: false
+
+jobs:
+  plot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: zgkn/model_forecast
+          path: model_forecast
+          sparse-checkout: coastlines.geojson
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt matplotlib
+
+      - name: Plot
+        continue-on-error: true
+        env:
+          DAY: ${{ inputs.day }}
+        run: python plot_day.py --assets model_forecast --out plot_out ${DAY:+--day "$DAY"}
+
+      - name: Publish to the test-today branch
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -s plot_out/report.json ]; then
+            echo "::warning title=plot::no report was written"
+            exit 0
+          fi
+          cd plot_out
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git checkout -q --orphan latest
+          git add -A
+          git commit -q -m "Plot test: $(jq -r '"\(.day) \(.status), \(.n_hours // 0) hours"' report.json)"
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push -q --force origin latest:test-today
+
+      - name: Fail unless the map was drawn
+        run: jq -e '.status == "ok"' plot_out/report.json
