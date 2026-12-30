@@ -162,7 +162,7 @@ def test_include_today_leaves_the_site_alone(run, tmp_path):
 
 def test_the_data_branch_files(run, tmp_path):
     site, pub, cache = run(Server(), "--include-today", "--publish-dir", str(tmp_path / "pub_a"))
-    assert sorted(p.name for p in pub.iterdir()) == ["README.md", "manifest.json", "rain.bin.gz", "summary.json"]
+    assert sorted(p.name for p in pub.iterdir()) == ["README.md", "manifest.json", "rain.bin.gz", "summary.json", "today.bin.gz"]
     assert (pub / "manifest.json").read_bytes() == (site / "data" / "manifest.json").read_bytes()
     assert (pub / "rain.bin.gz").read_bytes() == (site / "data" / "rain.bin.gz").read_bytes()
     assert "summary.json" in (pub / "README.md").read_text()
@@ -227,3 +227,22 @@ def test_a_rejected_login_does_not_print_the_credentials(monkeypatch, tmp_path, 
     out = capsys.readouterr()
     for secret in (SECRET_USER, SECRET_PW):
         assert secret not in str(e.value) and secret not in out.out and secret not in out.err
+
+
+def test_today_map_is_written_with_the_hours_there_are(run, tmp_path):
+    """today.bin.gz is one frame on the grid of rain.bin.gz: the mean rate of the hours so far x 24, as summary.json says."""
+    _, pub, _ = run(Server(hours_today=1), "--include-today", "--publish-dir", str(tmp_path / "pub_a"))
+    s = load(pub)
+    assert s["today_map"] == {"date": "2026-11-10", "hours": 1, "partial": True, "file": "today.bin.gz"}
+    raw = gzip.decompress((pub / "today.bin.gz").read_bytes())
+    assert len(raw) == gsmap.NY * gsmap.NX * 2
+    frame = np.frombuffer(raw, "<u2").reshape(gsmap.NY, gsmap.NX)
+    row, col = round((50 - -1.5) / 0.1), round((101.5 - 84) / 0.1)                  # inside the jambi square (101-102E, 2-1S)
+    assert frame[row, col] * 0.1 == pytest.approx(3.0 * 0.1 * 24, abs=0.1)
+
+
+def test_no_today_map_without_the_flag_or_without_files(run, tmp_path):
+    _, pub, _ = run(Server(), "--publish-dir", str(tmp_path / "pub_a"))
+    assert not (pub / "today.bin.gz").exists() and "today_map" not in load(pub)
+    _, pub2, _ = run(Server(hours_today=0), "--include-today", "--publish-dir", str(tmp_path / "pub_b"), name="b")
+    assert not (pub2 / "today.bin.gz").exists() and "today_map" not in load(pub2)

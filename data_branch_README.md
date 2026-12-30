@@ -44,3 +44,12 @@ Copies of the page's `data/` files, for the **complete days only** (today is not
 * `rain.bin.gz`: gzip of little-endian `uint16`, shape `(len(days), nlat, nlon)`, row 0 = north, column 0 = west. Value =
   tenths of mm/day (`x * 0.1`); `65535` = no data. In Python:
   `np.frombuffer(gzip.decompress(raw), "<u2").reshape(len(m["days"]), m["grid"]["nlat"], m["grid"]["nlon"])`.
+
+## today.bin.gz (only while the day in progress has at least one hourly file)
+
+The map of the day in progress, the one the page does not show. `summary.json` has `today_map` {date, hours, partial: true,
+file} when it is there.
+
+* `today.bin.gz`: gzip of little-endian `uint16`, shape `(nlat, nlon)` (one frame, the grid of `rain.bin.gz`), row 0 =
+  north, column 0 = west. Value = tenths of mm/day (`x * 0.1`) = the mean rain rate of the hours there are so far times 24
+  (not an accumulation, so it moves during the day); `65535` = no data. Same reading as one frame of `rain.bin.gz`.

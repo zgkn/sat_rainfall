@@ -552,10 +552,18 @@ def build_summary(days, columns, product, demo=False, generated=None):
     }
 
 
-def write_publish(publish_dir, site_dir, summary):
-    """The files of the `data` branch: summary.json, copies of the site's manifest.json and rain.bin.gz, a README."""
+def write_publish(publish_dir, site_dir, summary, today=None):
+    """The files of the `data` branch: summary.json, copies of the site's manifest.json and rain.bin.gz, a README.
+
+    today: the day in progress (the entry --include-today builds). When it has at least one hourly file, its map (mean rate of
+    the hours so far x 24, mm/day) is also written as today.bin.gz, one frame on the grid of rain.bin.gz, and summary.json gets
+    a `today_map` entry. The page and rain.bin.gz are not touched: they still hold complete days only."""
     publish_dir = Path(publish_dir)
     publish_dir.mkdir(parents=True, exist_ok=True)
+    if today is not None and int(today["hours"]) > 0 and np.isfinite(today["mm"]).any():
+        (publish_dir / "today.bin.gz").write_bytes(gzip.compress(encode(today["mm"]).astype("<u2").tobytes(), 9, mtime=0))
+        summary = dict(summary, today_map={"date": str(today["date"]), "hours": int(today["hours"]), "partial": True,
+                                            "file": "today.bin.gz"})
     (publish_dir / "summary.json").write_text(json.dumps(summary, separators=(",", ":")))
     for name in ("manifest.json", "rain.bin.gz"):
         shutil.copy(Path(site_dir) / "data" / name, publish_dir / name)
@@ -743,7 +751,7 @@ def main(argv=None):
     write_site(a.out, result, site_places, product, a.demo, a.assets, columns=places)
     if a.publish_dir:
         summary = build_summary(result + ([today_entry] if today_entry else []), places, product, a.demo)
-        write_publish(a.publish_dir, a.out, summary)
+        write_publish(a.publish_dir, a.out, summary, today_entry)
     return 0
 
 
